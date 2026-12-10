@@ -5,6 +5,7 @@
 #include <compy/util.h>
 
 #include <assert.h>
+#include <ctype.h>
 #include <string.h>
 
 #include <alloca.h>
@@ -16,13 +17,31 @@ Compy_HeaderMap Compy_HeaderMap_empty(void) {
     return self;
 }
 
+/*
+ * Header field names are case-insensitive (RFC 2326 section 4.2, by
+ * reference to RFC 2616 section 4.2): a client may send "authorization" or
+ * "CSEQ" for the names compy looks up as "Authorization" and "CSeq".
+ */
+static bool header_key_eq(CharSlice99 lhs, CharSlice99 rhs) {
+    if (lhs.len != rhs.len) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.len; i++) {
+        if (tolower((unsigned char)lhs.ptr[i]) !=
+            tolower((unsigned char)rhs.ptr[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Compy_HeaderMap_find(
     const Compy_HeaderMap *restrict self, CharSlice99 key,
     CharSlice99 *restrict value) {
     assert(self);
 
     for (size_t i = 0; i < self->len; i++) {
-        if (CharSlice99_primitive_eq(self->headers[i].key, key)) {
+        if (header_key_eq(self->headers[i].key, key)) {
             if (value != NULL) {
                 *value = self->headers[i].value;
             }

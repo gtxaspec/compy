@@ -187,6 +187,70 @@ TEST auth_check_valid_credentials(void) {
     PASS();
 }
 
+TEST auth_check_header_name_any_case(void) {
+    /* A client may write the header name "authorization". */
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+
+    /* First request without auth to get the nonce */
+    char buf1[1024] = {0};
+    Compy_Writer w1 = compy_string_writer(buf1);
+    Compy_Context *ctx1 = Compy_Context_new(w1, 1);
+
+    Compy_Request req1 = Compy_Request_uninit();
+    req1.cseq = 1;
+    req1.start_line.method = COMPY_METHOD_DESCRIBE;
+    req1.start_line.uri = CharSlice99_from_str("rtsp://camera/stream");
+    req1.header_map = Compy_HeaderMap_empty();
+
+    int first_ret __attribute__((unused)) = compy_auth_check(auth, ctx1, &req1);
+
+    /* Extract nonce from response */
+    char *nonce_start = strstr(buf1, "nonce=\"");
+    ASSERT(nonce_start != NULL);
+    nonce_start += strlen("nonce=\"");
+    char nonce[64] = {0};
+    char *nonce_end = strchr(nonce_start, '"');
+    ASSERT(nonce_end != NULL);
+    memcpy(nonce, nonce_start, (size_t)(nonce_end - nonce_start));
+
+    VTABLE(Compy_Context, Compy_Droppable).drop(ctx1);
+
+    /* Compute valid digest response */
+    char digest[33];
+    compy_digest_response(
+        digest, "admin", "IP Camera", "secret", nonce, "DESCRIBE",
+        "rtsp://camera/stream");
+
+    /* Build Authorization header */
+    char auth_header[512];
+    snprintf(
+        auth_header, sizeof auth_header,
+        "Digest username=\"admin\", realm=\"IP Camera\", "
+        "nonce=\"%s\", uri=\"rtsp://camera/stream\", response=\"%s\"",
+        nonce, digest);
+
+    /* Second request with valid auth */
+    char buf2[1024] = {0};
+    Compy_Writer w2 = compy_string_writer(buf2);
+    Compy_Context *ctx2 = Compy_Context_new(w2, 2);
+
+    Compy_Request req2 = Compy_Request_uninit();
+    req2.cseq = 2;
+    req2.start_line.method = COMPY_METHOD_DESCRIBE;
+    req2.start_line.uri = CharSlice99_from_str("rtsp://camera/stream");
+    req2.header_map = Compy_HeaderMap_empty();
+    Compy_HeaderMap_append(
+        &req2.header_map, (Compy_Header){CharSlice99_from_str("authorization"),
+                                         CharSlice99_from_str(auth_header)});
+
+    int ret = compy_auth_check(auth, ctx2, &req2);
+    ASSERT_EQ(0, ret);
+
+    VTABLE(Compy_Context, Compy_Droppable).drop(ctx2);
+    Compy_Auth_free(auth);
+    PASS();
+}
+
 TEST auth_check_wrong_password(void) {
     Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
 
@@ -487,6 +551,7 @@ SUITE(auth) {
     RUN_TEST(digest_response_different_nonces);
     RUN_TEST(auth_check_no_header);
     RUN_TEST(auth_check_valid_credentials);
+    RUN_TEST(auth_check_header_name_any_case);
     RUN_TEST(auth_check_wrong_password);
     RUN_TEST(auth_check_unknown_user);
     RUN_TEST(auth_check_bad_format);
