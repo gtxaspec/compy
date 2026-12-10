@@ -74,6 +74,27 @@ TEST serialize_request(void) {
     PASS();
 }
 
+TEST parse_request_header_names_any_case(void) {
+    /* Header names are case-insensitive (RFC 2326 4.2): "cseq" and
+     * "content-length" are CSeq and Content-Length. */
+    const char req[] =
+        "SET_PARAMETER rtsp://camera/stream RTSP/1.0\r\n"
+        "cseq: 3\r\n"
+        "content-length: 4\r\n"
+        "\r\n"
+        "body";
+
+    Compy_Request result = Compy_Request_uninit();
+    Compy_ParseResult ret = Compy_Request_parse(
+        &result, CharSlice99_new((char *)req, sizeof req - 1));
+
+    ASSERT(Compy_ParseResult_is_complete(ret));
+    ASSERT_EQ(3, result.cseq);
+    ASSERT(CharSlice99_primitive_eq(result.body, CharSlice99_from_str("body")));
+
+    PASS();
+}
+
 TEST parse_request_with_interleaved_prefix(void) {
     /*
      * During RTSPS streaming, the client sends RTCP RR as interleaved $
@@ -177,6 +198,7 @@ SUITE(types_request) {
     RUN_TEST(parse_request_prefix_never_reads_past_input);
     RUN_TEST(parse_request);
     RUN_TEST(serialize_request);
+    RUN_TEST(parse_request_header_names_any_case);
     RUN_TEST(parse_request_with_interleaved_prefix);
     RUN_TEST(parse_request_with_multiple_interleaved);
 }

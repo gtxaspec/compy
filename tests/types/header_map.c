@@ -63,6 +63,25 @@ TEST find(void) {
     PASS();
 }
 
+TEST find_ignores_key_case(void) {
+    Compy_HeaderMap map = Compy_HeaderMap_empty();
+    Compy_HeaderMap_append(
+        &map, (Compy_Header){CharSlice99_from_str("cseq"),
+                             CharSlice99_from_str("7")});
+    Compy_HeaderMap_append(
+        &map, (Compy_Header){CharSlice99_from_str("AUTHORIZATION"),
+                             CharSlice99_from_str("Digest x")});
+
+    CharSlice99 value;
+    ASSERT(Compy_HeaderMap_find(&map, COMPY_HEADER_C_SEQ, &value));
+    ASSERT(CharSlice99_primitive_eq(value, CharSlice99_from_str("7")));
+    ASSERT(Compy_HeaderMap_find(&map, COMPY_HEADER_AUTHORIZATION, &value));
+    ASSERT(CharSlice99_primitive_eq(value, CharSlice99_from_str("Digest x")));
+    ASSERT(!Compy_HeaderMap_contains_key(&map, COMPY_HEADER_CONTENT_LENGTH));
+
+    PASS();
+}
+
 TEST contains_key(void) {
     const Compy_HeaderMap map = HEADER_MAP;
 
@@ -117,6 +136,7 @@ SUITE(types_header_map) {
     RUN_TEST(parse_header_map);
     RUN_TEST(serialize_header_map);
     RUN_TEST(find);
+    RUN_TEST(find_ignores_key_case);
     RUN_TEST(contains_key);
     RUN_TEST(append);
     RUN_TEST(is_full);
