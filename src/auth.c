@@ -9,6 +9,8 @@
 #include <compy/priv/md5.h>
 
 #include <assert.h>
+#include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,11 +29,30 @@
 #define NONCE_WINDOW_SEC 60
 #define MAX_REALM        128
 
+/*
+ * qop=auth answers carry a client nonce (cnonce) and a request counter (nc)
+ * that must grow with every request. Nonces here are shared by every client
+ * challenged in the same second, so the counter is tracked per (nonce,
+ * cnonce), not per nonce: two clients on one nonce each start at nc=1.
+ * Entries outlive their nonce's window by nothing; a full table evicts the
+ * oldest, which can only let that one pair's next answer through again.
+ */
+#define NC_SLOTS 128
+
+typedef struct {
+    char nonce[NONCE_LEN + 1];
+    uint8_t cnonce_md5[16];
+    uint32_t nc;
+    uint32_t ts;
+} NcSlot;
+
 struct Compy_Auth {
     char realm[MAX_REALM];
     uint8_t secret[16];
     Compy_CredentialLookup lookup;
     void *user_data;
+    pthread_mutex_t nc_lock;
+    NcSlot nc_slots[NC_SLOTS];
 };
 
 /*
@@ -117,6 +138,8 @@ Compy_Auth *Compy_Auth_new(
     self->realm[sizeof(self->realm) - 1] = '\0';
     self->lookup = lookup;
     self->user_data = user_data;
+    memset(self->nc_slots, 0, sizeof self->nc_slots);
+    pthread_mutex_init(&self->nc_lock, NULL);
 
     if (generate_secret(self->secret, sizeof self->secret) != 0) {
         free(self);
@@ -128,6 +151,7 @@ Compy_Auth *Compy_Auth_new(
 
 void Compy_Auth_free(Compy_Auth *self) {
     assert(self);
+    pthread_mutex_destroy(&self->nc_lock);
     free(self);
 }
 
@@ -154,55 +178,95 @@ void compy_digest_response(
     compy_md5_hex((const uint8_t *)buf, strlen(buf), out);
 }
 
-/**
- * Parses a single key="value" or key=value parameter from a Digest
- * Authorization header. Advances *p past the consumed parameter.
+void compy_digest_response_qop(
+    char out[restrict 33], const char *username, const char *realm,
+    const char *password, const char *nonce, const char *nc, const char *cnonce,
+    const char *method, const char *uri) {
+    /*
+     * RFC 7616 Section 3.4.1, qop=auth:
+     * response = MD5(HA1:nonce:nc:cnonce:auth:HA2)
+     */
+    char ha1[33], ha2[33];
+    char buf[1024];
+
+    snprintf(buf, sizeof buf, "%s:%s:%s", username, realm, password);
+    compy_md5_hex((const uint8_t *)buf, strlen(buf), ha1);
+
+    snprintf(buf, sizeof buf, "%s:%s", method, uri);
+    compy_md5_hex((const uint8_t *)buf, strlen(buf), ha2);
+
+    snprintf(
+        buf, sizeof buf, "%s:%s:%s:%s:auth:%s", ha1, nonce, nc, cnonce, ha2);
+    compy_md5_hex((const uint8_t *)buf, strlen(buf), out);
+    explicit_bzero_fallback(buf, sizeof buf);
+}
+
+/*
+ * One auth-param of a Digest credentials list (RFC 7235 Section 2.1):
+ * name BWS "=" BWS ( token / quoted-string ). Names are returned as sent
+ * (compared case-insensitively by the caller); a quoted-string's
+ * quoted-pairs (RFC 7230 Section 3.2.6) are unescaped. Returns -1 at the
+ * end of the list or on a malformed parameter, which ends parsing.
  */
+static bool is_ows(char c) {
+    return c == ' ' || c == '\t';
+}
+
 static int parse_digest_param(
     const char **p, char *key, size_t key_max, char *value, size_t value_max) {
     const char *s = *p;
 
-    /* Skip whitespace and commas */
-    while (*s == ' ' || *s == ',' || *s == '\t') {
+    while (is_ows(*s) || *s == ',') {
         s++;
     }
     if (*s == '\0') {
         return -1;
     }
 
-    /* Read key */
     size_t ki = 0;
-    while (*s && *s != '=' && ki < key_max - 1) {
-        key[ki++] = *s++;
+    while (*s && *s != '=' && *s != ',' && !is_ows(*s)) {
+        if (ki < key_max - 1) {
+            key[ki++] = *s;
+        }
+        s++;
     }
     key[ki] = '\0';
-
-    if (*s != '=') {
+    while (is_ows(*s)) {
+        s++;
+    }
+    if (ki == 0 || *s != '=') {
         return -1;
     }
     s++;
-
-    /* Read value (optionally quoted) */
-    bool quoted = (*s == '"');
-    if (quoted) {
+    while (is_ows(*s)) {
         s++;
     }
 
     size_t vi = 0;
-    while (*s && vi < value_max - 1) {
-        if (quoted && *s == '"') {
-            break;
+    if (*s == '"') {
+        s++;
+        while (*s && *s != '"') {
+            if (*s == '\\' && s[1] != '\0') {
+                s++;
+            }
+            if (vi < value_max - 1) {
+                value[vi++] = *s;
+            }
+            s++;
         }
-        if (!quoted && (*s == ',' || *s == ' ')) {
-            break;
+        if (*s != '"') {
+            return -1;
         }
-        value[vi++] = *s++;
+        s++;
+    } else {
+        while (*s && *s != ',' && !is_ows(*s)) {
+            if (vi < value_max - 1) {
+                value[vi++] = *s;
+            }
+            s++;
+        }
     }
     value[vi] = '\0';
-
-    if (quoted && *s == '"') {
-        s++;
-    }
 
     *p = s;
     return 0;
@@ -260,6 +324,63 @@ static bool uri_matches_request(const char *header_uri, CharSlice99 request) {
     return b_len > a_len + 1 && !memchr(b + a_len + 1, '/', b_len - a_len - 1);
 }
 
+/*
+ * Records nc for (nonce, cnonce) and says whether it is new: an nc not above
+ * the last one seen for that pair is a replay. Called only for an answer
+ * whose digest already checked out, so a forged answer cannot fill the table.
+ */
+static bool
+nc_fresh(Compy_Auth *self, const char *nonce, const char *cnonce, uint32_t nc) {
+    uint8_t cmd5[16];
+    char hex[33];
+    compy_md5_hex((const uint8_t *)cnonce, strlen(cnonce), hex);
+    for (int i = 0; i < 16; i++) {
+        unsigned v;
+        sscanf(hex + 2 * i, "%2x", &v);
+        cmd5[i] = (uint8_t)v;
+    }
+    uint32_t now = (uint32_t)time(NULL);
+
+    pthread_mutex_lock(&self->nc_lock);
+    NcSlot *victim = &self->nc_slots[0];
+    for (int i = 0; i < NC_SLOTS; i++) {
+        NcSlot *slot = &self->nc_slots[i];
+        if (slot->nonce[0] && strcmp(slot->nonce, nonce) == 0 &&
+            memcmp(slot->cnonce_md5, cmd5, 16) == 0) {
+            bool fresh = nc > slot->nc;
+            if (fresh) {
+                slot->nc = nc;
+                slot->ts = now;
+            }
+            pthread_mutex_unlock(&self->nc_lock);
+            return fresh;
+        }
+        if (!slot->nonce[0] || now - slot->ts > NONCE_WINDOW_SEC) {
+            victim = slot;
+        } else if (victim->nonce[0] && slot->ts < victim->ts) {
+            victim = slot;
+        }
+    }
+    snprintf(victim->nonce, sizeof victim->nonce, "%s", nonce);
+    memcpy(victim->cnonce_md5, cmd5, 16);
+    victim->nc = nc;
+    victim->ts = now;
+    pthread_mutex_unlock(&self->nc_lock);
+    return true;
+}
+
+static bool is_nc(const char *s) {
+    if (strlen(s) != 8) {
+        return false;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (!isxdigit((unsigned char)s[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int compy_auth_check(
     Compy_Auth *self, Compy_Context *ctx, const Compy_Request *req) {
     assert(self);
@@ -287,6 +408,11 @@ int compy_auth_check(
     char nonce[NONCE_LEN + 1] = {0};
     char uri[512] = {0};
     char response[33] = {0};
+    char qop[16] = {0};
+    char nc[16] = {0};
+    char cnonce[128] = {0};
+    char algorithm[32] = {0};
+    bool have_qop = false, have_nc = false, have_cnonce = false;
 
     /* Null-terminate for parsing */
     char auth_str[1024];
@@ -299,17 +425,44 @@ int compy_auth_check(
     const char *p = auth_str;
     char key[64], value[512];
     while (parse_digest_param(&p, key, sizeof key, value, sizeof value) == 0) {
-        if (strcmp(key, "username") == 0) {
+        /* auth-param names are case-insensitive (RFC 7235 Section 2.1) */
+        if (strcasecmp(key, "username") == 0) {
             strncpy(username, value, sizeof(username) - 1);
-        } else if (strcmp(key, "realm") == 0) {
+        } else if (strcasecmp(key, "realm") == 0) {
             strncpy(realm, value, sizeof(realm) - 1);
-        } else if (strcmp(key, "nonce") == 0) {
+        } else if (strcasecmp(key, "nonce") == 0) {
             strncpy(nonce, value, sizeof(nonce) - 1);
-        } else if (strcmp(key, "uri") == 0) {
+        } else if (strcasecmp(key, "uri") == 0) {
             strncpy(uri, value, sizeof(uri) - 1);
-        } else if (strcmp(key, "response") == 0) {
+        } else if (strcasecmp(key, "response") == 0) {
             strncpy(response, value, sizeof(response) - 1);
+        } else if (strcasecmp(key, "qop") == 0) {
+            strncpy(qop, value, sizeof(qop) - 1);
+            have_qop = true;
+        } else if (strcasecmp(key, "nc") == 0) {
+            strncpy(nc, value, sizeof(nc) - 1);
+            have_nc = true;
+        } else if (strcasecmp(key, "cnonce") == 0) {
+            strncpy(cnonce, value, sizeof(cnonce) - 1);
+            have_cnonce = true;
+        } else if (strcasecmp(key, "algorithm") == 0) {
+            strncpy(algorithm, value, sizeof(algorithm) - 1);
         }
+    }
+
+    /* Only MD5 is offered; an answer computed another way cannot match. */
+    if (algorithm[0] && strcasecmp(algorithm, "MD5") != 0) {
+        goto challenge;
+    }
+    /* qop=auth carries nc and cnonce; the RFC 2069 form carries neither.
+     * Anything else (auth-int, or half of the qop set) is refused. */
+    if (have_qop) {
+        if (strcasecmp(qop, "auth") != 0 || !have_nc || !is_nc(nc) ||
+            !have_cnonce || cnonce[0] == '\0') {
+            goto challenge;
+        }
+    } else if (have_nc || have_cnonce) {
+        goto challenge;
     }
 
     /* Validate required fields */
@@ -351,8 +504,14 @@ int compy_auth_check(
 
     /* Compute expected response */
     char expected[33];
-    compy_digest_response(
-        expected, username, self->realm, password, nonce, method, uri);
+    if (have_qop) {
+        compy_digest_response_qop(
+            expected, username, self->realm, password, nonce, nc, cnonce,
+            method, uri);
+    } else {
+        compy_digest_response(
+            expected, username, self->realm, password, nonce, method, uri);
+    }
 
     /* Wipe password from stack immediately */
     explicit_bzero_fallback(password, sizeof password);
@@ -363,7 +522,14 @@ int compy_auth_check(
         diff |= (uint8_t)(expected[i] ^ response[i]);
     }
 
-    if (diff != 0) {
+    if (diff != 0 || strlen(response) != 32) {
+        goto challenge;
+    }
+
+    /* A qop answer replayed with an nc already seen is refused. The RFC 2069
+     * form has no counter: it stays replayable within the nonce window. */
+    if (have_qop &&
+        !nc_fresh(self, nonce, cnonce, (uint32_t)strtoul(nc, NULL, 16))) {
         goto challenge;
     }
 
@@ -376,8 +542,8 @@ challenge:;
     make_nonce(self, (uint32_t)time(NULL), fresh);
     compy_header(
         ctx, COMPY_HEADER_WWW_AUTHENTICATE,
-        "Digest realm=\"%s\", nonce=\"%s\"%s", self->realm, fresh,
-        stale ? ", stale=true" : "");
+        "Digest realm=\"%s\", nonce=\"%s\", algorithm=MD5, qop=\"auth\"%s",
+        self->realm, fresh, stale ? ", stale=true" : "");
     compy_respond(ctx, COMPY_STATUS_UNAUTHORIZED, "Unauthorized");
     return -1;
 }

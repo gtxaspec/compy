@@ -29,7 +29,7 @@ static bool test_lookup(
     void *user_data) {
     (void)user_data;
 
-    if (strcmp(username, "admin") == 0) {
+    if (strcmp(username, "admin") == 0 || strcmp(username, "ad\"m\\in") == 0) {
         strncpy(password_out, "secret", password_max - 1);
         password_out[password_max - 1] = '\0';
         return true;
@@ -545,6 +545,235 @@ TEST auth_check_nonce_expires(void) {
     PASS();
 }
 
+/* --- RFC 7616 / 7235: qop=auth, parameter syntax, algorithm --- */
+
+#define QURI "rtsp://camera/stream"
+
+/* Asks for a challenge; returns its nonce and, optionally, the reply. */
+static void get_challenge(Compy_Auth *auth, char nonce[64], char *reply) {
+    char buf[1024] = {0};
+    Compy_Writer w = compy_string_writer(buf);
+    Compy_Context *ctx = Compy_Context_new(w, 1);
+    Compy_Request req = Compy_Request_uninit();
+    req.cseq = 1;
+    req.start_line.method = COMPY_METHOD_DESCRIBE;
+    req.start_line.uri = CharSlice99_from_str(QURI);
+    req.header_map = Compy_HeaderMap_empty();
+    int ret __attribute__((unused)) = compy_auth_check(auth, ctx, &req);
+    char *start = strstr(buf, "nonce=\"") + strlen("nonce=\"");
+    memset(nonce, 0, 64);
+    memcpy(nonce, start, (size_t)(strchr(start, '"') - start));
+    if (reply) {
+        snprintf(reply, 1024, "%s", buf);
+    }
+    VTABLE(Compy_Context, Compy_Droppable).drop(ctx);
+}
+
+/* Sends one DESCRIBE QURI with this Authorization value. */
+static int send_auth(Compy_Auth *auth, const char *header) {
+    char buf[1024] = {0};
+    Compy_Writer w = compy_string_writer(buf);
+    Compy_Context *ctx = Compy_Context_new(w, 2);
+    Compy_Request req = Compy_Request_uninit();
+    req.cseq = 2;
+    req.start_line.method = COMPY_METHOD_DESCRIBE;
+    req.start_line.uri = CharSlice99_from_str(QURI);
+    req.header_map = Compy_HeaderMap_empty();
+    Compy_HeaderMap_append(
+        &req.header_map, (Compy_Header){COMPY_HEADER_AUTHORIZATION,
+                                        CharSlice99_from_str((char *)header)});
+    int ret = compy_auth_check(auth, ctx, &req);
+    VTABLE(Compy_Context, Compy_Droppable).drop(ctx);
+    return ret;
+}
+
+/* A qop=auth answer for admin with this nc and cnonce. */
+static void qop_answer(
+    char *out, size_t size, const char *nonce, const char *nc,
+    const char *cnonce) {
+    char digest[33];
+    compy_digest_response_qop(
+        digest, "admin", "IP Camera", "secret", nonce, nc, cnonce, "DESCRIBE",
+        QURI);
+    snprintf(
+        out, size,
+        "Digest username=\"admin\", realm=\"IP Camera\", nonce=\"%s\", "
+        "uri=\"" QURI "\", qop=auth, nc=%s, cnonce=\"%s\", response=\"%s\"",
+        nonce, nc, cnonce, digest);
+}
+
+TEST challenge_offers_qop_auth_and_md5(void) {
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], reply[1024];
+    get_challenge(auth, nonce, reply);
+    ASSERT(strstr(reply, "qop=\"auth\"") != NULL);
+    ASSERT(strstr(reply, "algorithm=MD5") != NULL);
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST qop_auth_answer_accepted(void) {
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512];
+    get_challenge(auth, nonce, NULL);
+    qop_answer(hdr, sizeof hdr, nonce, "00000001", "0a4f113b");
+    ASSERT_EQ(0, send_auth(auth, hdr));
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST qop_answer_with_the_rfc2069_digest_refused(void) {
+    /* qop=auth claimed, but the response is the no-qop formula */
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512], digest[33];
+    get_challenge(auth, nonce, NULL);
+    compy_digest_response(
+        digest, "admin", "IP Camera", "secret", nonce, "DESCRIBE", QURI);
+    snprintf(
+        hdr, sizeof hdr,
+        "Digest username=\"admin\", realm=\"IP Camera\", nonce=\"%s\", "
+        "uri=\"" QURI
+        "\", qop=auth, nc=00000001, cnonce=\"c1\", "
+        "response=\"%s\"",
+        nonce, digest);
+    ASSERT_EQ(-1, send_auth(auth, hdr));
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST qop_nc_replay_refused(void) {
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512];
+    get_challenge(auth, nonce, NULL);
+    qop_answer(hdr, sizeof hdr, nonce, "00000001", "c1");
+    ASSERT_EQ(0, send_auth(auth, hdr));
+    /* The same answer again is a replay */
+    ASSERT_EQ(-1, send_auth(auth, hdr));
+    /* The client's next request counts on */
+    qop_answer(hdr, sizeof hdr, nonce, "00000002", "c1");
+    ASSERT_EQ(0, send_auth(auth, hdr));
+    /* ...and may not go back */
+    qop_answer(hdr, sizeof hdr, nonce, "00000002", "c1");
+    ASSERT_EQ(-1, send_auth(auth, hdr));
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST qop_two_clients_share_a_nonce(void) {
+    /* Nonces are per second, not per client: each client's cnonce keeps
+     * its own counter, so both start at 1 */
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512];
+    get_challenge(auth, nonce, NULL);
+    qop_answer(hdr, sizeof hdr, nonce, "00000001", "clientA");
+    ASSERT_EQ(0, send_auth(auth, hdr));
+    qop_answer(hdr, sizeof hdr, nonce, "00000001", "clientB");
+    ASSERT_EQ(0, send_auth(auth, hdr));
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST qop_incomplete_or_other_refused(void) {
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512], digest[33];
+    get_challenge(auth, nonce, NULL);
+    compy_digest_response_qop(
+        digest, "admin", "IP Camera", "secret", nonce, "00000001", "c1",
+        "DESCRIBE", QURI);
+    const char *bad[] = {
+        /* qop without nc */
+        "qop=auth, cnonce=\"c1\"",
+        /* qop without cnonce */
+        "qop=auth, nc=00000001",
+        /* nc not 8 hex digits */
+        "qop=auth, nc=1, cnonce=\"c1\"",
+        "qop=auth, nc=0000000g, cnonce=\"c1\"",
+        /* a qop we do not offer */
+        "qop=auth-int, nc=00000001, cnonce=\"c1\"",
+        /* nc and cnonce without qop */
+        "nc=00000001, cnonce=\"c1\"",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        snprintf(
+            hdr, sizeof hdr,
+            "Digest username=\"admin\", realm=\"IP Camera\", nonce=\"%s\", "
+            "uri=\"" QURI "\", %s, response=\"%s\"",
+            nonce, bad[i], digest);
+        ASSERT_EQ_FMT(-1, send_auth(auth, hdr), "%d");
+    }
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST algorithm_md5_accepted_others_refused(void) {
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512], digest[33];
+    get_challenge(auth, nonce, NULL);
+    compy_digest_response(
+        digest, "admin", "IP Camera", "secret", nonce, "DESCRIBE", QURI);
+    const char *algs[] = {"MD5", "md5", "SHA-256", "MD5-sess"};
+    const int want[] = {0, 0, -1, -1};
+    for (int i = 0; i < 4; i++) {
+        snprintf(
+            hdr, sizeof hdr,
+            "Digest username=\"admin\", realm=\"IP Camera\", nonce=\"%s\", "
+            "uri=\"" QURI "\", algorithm=%s, response=\"%s\"",
+            nonce, algs[i], digest);
+        ASSERT_EQ_FMT(want[i], send_auth(auth, hdr), "%d");
+    }
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST param_names_any_case_and_whitespace(void) {
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512], digest[33];
+    get_challenge(auth, nonce, NULL);
+    compy_digest_response(
+        digest, "admin", "IP Camera", "secret", nonce, "DESCRIBE", QURI);
+    snprintf(
+        hdr, sizeof hdr,
+        "Digest USERNAME = \"admin\" ,Realm=\t\"IP Camera\",  NONCE= \"%s\","
+        "Uri =\"" QURI "\", Response=\"%s\"",
+        nonce, digest);
+    ASSERT_EQ(0, send_auth(auth, hdr));
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST quoted_pair_unescaped(void) {
+    /* The username ad"m\in, sent as "ad\"m\\in" */
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512], digest[33];
+    get_challenge(auth, nonce, NULL);
+    compy_digest_response(
+        digest, "ad\"m\\in", "IP Camera", "secret", nonce, "DESCRIBE", QURI);
+    snprintf(
+        hdr, sizeof hdr,
+        "Digest username=\"ad\\\"m\\\\in\", realm=\"IP Camera\", "
+        "nonce=\"%s\", uri=\"" QURI "\", response=\"%s\"",
+        nonce, digest);
+    ASSERT_EQ(0, send_auth(auth, hdr));
+    Compy_Auth_free(auth);
+    PASS();
+}
+
+TEST unterminated_quoted_value_refused(void) {
+    Compy_Auth *auth = Compy_Auth_new("IP Camera", test_lookup, NULL);
+    char nonce[64], hdr[512], digest[33];
+    get_challenge(auth, nonce, NULL);
+    compy_digest_response(
+        digest, "admin", "IP Camera", "secret", nonce, "DESCRIBE", QURI);
+    snprintf(
+        hdr, sizeof hdr,
+        "Digest username=\"admin\", realm=\"IP Camera\", nonce=\"%s\", "
+        "uri=\"" QURI "\", response=\"%s",
+        nonce, digest);
+    ASSERT_EQ(-1, send_auth(auth, hdr));
+    Compy_Auth_free(auth);
+    PASS();
+}
+
 SUITE(auth) {
     RUN_TEST(digest_response_rfc2617);
     RUN_TEST(digest_response_different_methods);
@@ -559,4 +788,14 @@ SUITE(auth) {
     RUN_TEST(auth_check_uri_forms_accepted);
     RUN_TEST(auth_check_base_uri_covers_its_tracks);
     RUN_TEST(auth_check_nonce_expires);
+    RUN_TEST(challenge_offers_qop_auth_and_md5);
+    RUN_TEST(qop_auth_answer_accepted);
+    RUN_TEST(qop_answer_with_the_rfc2069_digest_refused);
+    RUN_TEST(qop_nc_replay_refused);
+    RUN_TEST(qop_two_clients_share_a_nonce);
+    RUN_TEST(qop_incomplete_or_other_refused);
+    RUN_TEST(algorithm_md5_accepted_others_refused);
+    RUN_TEST(param_names_any_case_and_whitespace);
+    RUN_TEST(quoted_pair_unescaped);
+    RUN_TEST(unterminated_quoted_value_refused);
 }

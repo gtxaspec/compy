@@ -1,11 +1,17 @@
 /**
  * @file
- * @brief RFC 2617 Digest authentication for RTSP.
+ * @brief Digest authentication for RTSP (RFC 7616, MD5).
  *
  * Provides server-side Digest authentication as required by ONVIF and
  * most NVR/VMS systems. The application supplies a credential lookup
  * function; the library handles nonce generation, digest validation,
  * and 401 challenge responses.
+ *
+ * The challenge offers `algorithm=MD5, qop="auth"`. An answer with
+ * qop=auth is checked with its nc and cnonce, and an nc already seen for
+ * the same nonce and cnonce is refused as a replay. An answer in the
+ * RFC 2069 form (no qop) is still accepted, for clients that only speak
+ * it. Any other algorithm or qop is refused with a new challenge.
  *
  * Typical usage in a Controller's `before()` hook:
  * @code
@@ -118,3 +124,21 @@ void compy_digest_response(
     char out[restrict 33], const char *username, const char *realm,
     const char *password, const char *nonce, const char *method,
     const char *uri);
+
+/**
+ * Computes the MD5 Digest response hash for qop=auth per RFC 7616 Section
+ * 3.4.1.
+ *
+ * `response =
+ * MD5(MD5(username:realm:password):nonce:nc:cnonce:auth:MD5(method:uri))`
+ *
+ * @param[out] out Output buffer, must be at least 33 bytes (32 hex + null).
+ * @param[in] nc The request counter as sent, 8 hex digits.
+ * @param[in] cnonce The client nonce.
+ *
+ * The other parameters are as for `compy_digest_response`.
+ */
+void compy_digest_response_qop(
+    char out[restrict 33], const char *username, const char *realm,
+    const char *password, const char *nonce, const char *nc, const char *cnonce,
+    const char *method, const char *uri);
