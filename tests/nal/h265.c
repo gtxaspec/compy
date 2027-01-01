@@ -23,7 +23,7 @@ TEST serialize(void) {
     };
 
     const uint16_t ret = Compy_H265NalHeader_serialize(h);
-    ASSERT_EQ(0b1010110101001011, ret);
+    ASSERT_MEM_EQ(((uint8_t[]){0b01001011, 0b10101101}), &ret, sizeof ret);
 
     PASS();
 }

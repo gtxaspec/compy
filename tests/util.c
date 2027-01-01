@@ -113,9 +113,10 @@ TEST interleaved_header(void) {
     uint8_t channel_id = 123;
     uint16_t payload_len = 54321;
 
-    const uint32_t binary = compy_interleaved_header(channel_id, payload_len);
+    const uint32_t binary =
+        compy_interleaved_header(channel_id, htons(payload_len));
 
-    ASSERT_EQ(0xd4317b24, binary);
+    ASSERT_MEM_EQ(((uint8_t[]){'$', 123, 0xd4, 0x31}), &binary, sizeof binary);
 
     PASS();
 }
